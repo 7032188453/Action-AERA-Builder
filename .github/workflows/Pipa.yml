@@ -57,11 +57,18 @@ jobs:
       timeout-minutes: 15
       uses: rokibhasansagar/slimhub_actions@main
 
+    # Only .github is needed: it holds the installer (installer.zip or installer/)
+    - name: Checkout repo (installer template)
+      uses: actions/checkout@v4
+      with:
+        sparse-checkout: .github
+        path: repo
+
     - name: Prepare the build environment
       run: |
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq \
-          git python3 tar aria2 ccache
+          git python3 tar aria2 ccache zip unzip cpio
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq \
           linux-modules-extra-$(uname -r) || \
           echo "linux-modules-extra-$(uname -r) unavailable; continuing without it"
@@ -286,6 +293,71 @@ jobs:
           ${{ env.SRC_DIR }}/out/.ninja_log
         if-no-files-found: ignore
 
+    # Replace the stock flashable zip with the installer from .github + the
+    # freshly built recovery ramdisk, keeping the original file name.
+    - name: Replace flashable zip with installer + ramdisk.cpio
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        D="$GITHUB_WORKSPACE/${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}"
+        I="$GITHUB_WORKSPACE/repo/.github"
+        T="$(mktemp -d)"
+        P="$T/pkg"
+        mkdir -p "$P"
+
+        # 1. installer template (.github/installer.zip, or the unpacked .github/installer/)
+        if [ -f "$I/installer.zip" ]; then
+          unzip -q "$I/installer.zip" -d "$P"
+        elif [ -d "$I/installer" ]; then
+          cp -a "$I/installer/." "$P/"
+        else
+          echo "::error::no installer found: add .github/installer.zip (or .github/installer/) to the repo"
+          exit 1
+        fi
+        U="$P/META-INF/com/google/android/update-binary"
+        [ -f "$U" ] || { echo "::error::installer has no META-INF/com/google/android/update-binary"; exit 1; }
+        chmod 755 "$U"
+        chmod 755 "$P"/tools/* 2>/dev/null || true
+        rm -f "$P/ramdisk.cpio"
+
+        # 2. ramdisk.cpio = the recovery ramdisk of this build
+        #    (update-binary decompresses it itself via magiskboot if needed)
+        R="$P/ramdisk.cpio"
+        SRC=
+        for n in ramdisk-recovery.img ramdisk-recovery.cpio \
+                 vendor_ramdisk-recovery.img vendor_ramdisk-recovery.cpio \
+                 vendor_ramdisk/recovery.cpio; do
+          if [ -f "$D/$n" ]; then SRC="$D/$n"; break; fi
+        done
+        if [ -n "$SRC" ]; then
+          echo "ramdisk source: $SRC"
+          cp "$SRC" "$R"
+        elif [ -d "$D/recovery/root" ]; then
+          echo "ramdisk source: packing $D/recovery/root"
+          ( cd "$D/recovery/root" && find . -mindepth 1 | cpio -o -H newc -R 0:0 > "$R" )
+        else
+          echo "::error::no recovery ramdisk found in $D"
+          ls -la "$D"
+          exit 1
+        fi
+        [ -s "$R" ] || { echo "::error::ramdisk.cpio is empty"; exit 1; }
+        ls -l "$R"
+
+        # 3. nuke the existing zip(s), keep their names
+        names=()
+        for z in "$D"/AERA-R*.zip; do names+=("$(basename "$z")"); done
+        if [ ${#names[@]} -eq 0 ]; then
+          # no zip was produced: derive the name from the image
+          for i in "$D"/AERA-R*.img; do names+=("$(basename "${i%.img}").zip"); done
+        fi
+        [ ${#names[@]} -gt 0 ] || { echo "::error::no AERA-R* zip or img to take the name from"; ls -la "$D"; exit 1; }
+        rm -f "$D"/AERA-R*.zip "$D"/AERA-R*.zip.md5
+
+        for n in "${names[@]}"; do
+          ( cd "$P" && zip -qr9X "$D/$n" . )
+          echo "created $n"
+        done
+
     - name: Verify the flashable zip
       run: |
         set +e
@@ -308,26 +380,11 @@ jobs:
     - name: Check the output directory
       run: ls -l "${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/"
 
-    - name: Upload recovery images as an artifact (in case the release step fails)
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: recovery-images
-        path: |
-          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.img
-          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip
-          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip.md5
-          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/vendor_boot.img
-        if-no-files-found: ignore
-
     - name: Upload to release
       uses: softprops/action-gh-release@v3
       with:
         files: |
-          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.img
           ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip
-          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip.md5
-          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/vendor_boot.img
         fail_on_unmatched_files: false
         name: ${{ env.DEVICE_NAME }}-${{ inputs.vendor_boot_recovery && 'vBaR' || 'boot' }}-${{ env.DEVICE_TREE_BRANCH }}-${{ steps.devtree_commit.outputs.commit }}
         tag_name: ${{ github.run_id }}
