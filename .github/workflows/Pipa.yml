@@ -157,6 +157,52 @@ jobs:
         PY
         grep -n -B1 -A2 "AERA_NO_VOLUME_KEYS_PATCH" "${{ env.SRC_DIR }}/bootable/recovery/aeraui/core/runner.cpp"
 
+    - name: AERA - apply fast flash ROM scripts patch
+      run: |
+        # Patch is embedded below, relative to bootable/recovery (-p1).
+        cat > "$RUNNER_TEMP/fastflash-rom-scripts.patch" <<'EOF'
+        --- a/aeraui/platform/aera_backend.cpp
+        +++ b/aeraui/platform/aera_backend.cpp
+        @@ -1547,6 +1547,16 @@
+               } performance;
+               DataManager::SetProgress(0.0f);
+               DataManager::SetValue("tw_size_progress", "");
+        +      // Fast flash bypasses the ZIP installer, so run the same ROM hooks it
+        +      // would have run. Only for a full-payload (ROM) flash, never for manual
+        +      // image selection. The pre script runs before any partition is claimed.
+        +      const bool run_rom_scripts = request.payload_full;
+        +      if (run_rom_scripts && TWFunc::Path_Exists(AERA_PRE_ROM_FLASH_SCRIPT)) {
+        +        DataManager::SetValue("tw_file_progress", "Running pre-flash script");
+        +        TWFunc::Fox_Property_Set("aera.fast_flash", "1");
+        +        TWFunc::Fox_Property_Set("aera.fast_flash.slot", request.payload_slot);
+        +        TWFunc::RunFoxScript(AERA_PRE_ROM_FLASH_SCRIPT, request.path);
+        +      }
+               std::string error;
+               std::atomic<size_t> verified_count{0};
+               bool writer_started = false;
+        @@ -1667,6 +1677,11 @@
+                     " images were flashed and verified. Remaining images were not flashed.";
+                 return fail(detail);
+               }
+        +      // Success only: a failed or partial flash never reaches this point.
+        +      if (run_rom_scripts && TWFunc::Path_Exists(AERA_POST_ROM_FLASH_SCRIPT)) {
+        +        DataManager::SetValue("tw_file_progress", "Running post-flash script");
+        +        TWFunc::RunFoxScript(AERA_POST_ROM_FLASH_SCRIPT, request.path);
+        +      }
+               DataManager::SetValue("tw_file_progress", request.payload_full ?
+                   "Full payload flashed and verified; active slot unchanged" :
+                   "Selected images flashed and verified; active slot unchanged");
+        EOF
+        PATCH="$RUNNER_TEMP/fastflash-rom-scripts.patch"
+        cd "${{ env.SRC_DIR }}/bootable/recovery"
+        if patch -p1 -R --dry-run -s < "$PATCH" >/dev/null 2>&1; then
+          echo "Patch already applied, skipping"
+        else
+          patch -p1 --dry-run < "$PATCH" || { echo "::error::fastflash patch does not apply to this bootable/recovery"; exit 1; }
+          patch -p1 < "$PATCH"
+        fi
+        grep -rn "AERA_PRE_ROM_FLASH_SCRIPT\|AERA_POST_ROM_FLASH_SCRIPT" . | head
+
     - name: Get bootable/recovery commit
       id: recovery_commit
       run: |
