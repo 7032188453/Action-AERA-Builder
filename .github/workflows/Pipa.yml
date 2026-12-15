@@ -1,25 +1,26 @@
-name: Build AERA recovery (pipa)
+# ============================================================
+# Credits
+#   - heppysingh
+#   - azzyc
+#   - all contributors 
+# ============================================================
+
+name: Build AERA recovery
 
 on:
   workflow_dispatch:
     inputs:
       device_tree_url:
-        description: "Device tree repository (the pipa tree)"
+        description: "Device tree repository"
         required: true
-        default: https://github.com/Adithy4n/pipa.git
+        default: https://github.com/Adithy4n/recovery_device_xiaomi_sky.git
         type: string
 
       device_tree_branch:
         description: "Device tree branch"
         required: true
-        default: aera
+        default: Abort
         type: string
-
-      vendor_boot_recovery:
-        description: "Build as vendor_boot-as-recovery (AERA_VENDOR_BOOT_RECOVERY=1, vendorbootimage). Off = normal recovery-as-boot build"
-        required: false
-        default: true
-        type: boolean
 
       nuke_volume_keys:
         description: "Disable the hardware volume keys (no overlay, no audio volume file updates)"
@@ -41,11 +42,11 @@ jobs:
       SRC_DIR: aera
       DEVICE_TREE_URL: ${{ inputs.device_tree_url }}
       DEVICE_TREE_BRANCH: ${{ inputs.device_tree_branch }}
-      DEVICE_PATH: device/xiaomi/pipa
-      DEVICE_NAME: pipa
-      MAKEFILE_NAME: twrp_pipa-bp2a-eng
-      # "vendorboot" -> mka vendorbootimage ; "recovery" -> mka recoveryimage
-      BUILD_TARGET: ${{ inputs.vendor_boot_recovery && 'vendorboot' || 'recovery' }}
+      DEVICE_TREE_WEB: https://github.com/Adithy4n/recovery_device_xiaomi_sky
+      DEVICE_PATH: device/xiaomi/sky
+      DEVICE_NAME: sky
+      MAKEFILE_NAME: twrp_sky-bp2a-eng
+      BUILD_TARGET: recovery
       TZ: Asia/Kolkata
       USE_CCACHE: "1"
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -57,18 +58,11 @@ jobs:
       timeout-minutes: 15
       uses: rokibhasansagar/slimhub_actions@main
 
-    # Only .github is needed: it holds the installer (installer.zip or installer/)
-    - name: Checkout repo (installer template)
-      uses: actions/checkout@v4
-      with:
-        sparse-checkout: .github
-        path: repo
-
     - name: Prepare the build environment
       run: |
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq \
-          git python3 tar aria2 ccache zip unzip cpio
+          git python3 tar aria2 ccache
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq \
           linux-modules-extra-$(uname -r) || \
           echo "linux-modules-extra-$(uname -r) unavailable; continuing without it"
@@ -80,11 +74,7 @@ jobs:
       uses: actions/cache/restore@v4
       with:
         path: ${{ env.CCACHE_DIR }}
-        # GitHub caches are immutable per key, so every run saves under its own key
-        # and restores the newest one by prefix.
-        key: ${{ env.MANIFEST_BRANCH }}-pipa-ccache-${{ github.run_id }}
-        restore-keys: |
-          ${{ env.MANIFEST_BRANCH }}-pipa-ccache
+        key: ${{ env.MANIFEST_BRANCH }}-sky-ccache
       continue-on-error: true
 
     - name: Install OpenJDK
@@ -93,27 +83,31 @@ jobs:
         distribution: 'zulu'
         java-version: '17'
 
+    - name: Set swap space
+      timeout-minutes: 15
+      uses: pierotofy/set-swap-space@master
+      with:
+        swap-size-gb: 30
+
+    - name: Enable zram
+      run: |
+        # Extra compressed swap so soong/ninja don't get OOM-killed.
+        # Non-fatal: the build continues on plain swap if zram is unavailable.
+        if sudo modprobe zram; then
+          ZRAM_DEV=$(sudo zramctl --find --size 12G --algorithm zstd) && \
+          sudo mkswap "$ZRAM_DEV" && \
+          sudo swapon -p 100 "$ZRAM_DEV" || \
+          echo "::warning::zram setup failed; continuing without it."
+        else
+          echo "::warning::zram module unavailable; continuing without it."
+        fi
+        swapon --show
+
     - name: Sync AERA sources
       run: |
         mkdir -p "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
         cd "$GITHUB_WORKSPACE/${{ env.SRC_DIR }}"
         repo init --depth=1 -u ${{ env.SYNC_URL }} -b ${{ env.MANIFEST_BRANCH }}
-
-        # Projects the pipa tree needs but the AERA manifest does not sync:
-        #  - hardware/qcom-caf/bootctrl: soong namespace imported by device/xiaomi/pipa/Android.bp
-        #  - vendor/qcom/opensource/interfaces: vendor.display.config@1.0/@2.0 used by device.mk
-        #    (use lineage-23.2, like OrangeFox does for Android 16: 24.0 adds qacs, which needs commonsys-intf/display, and that
-        #     repo uses Soong properties newer than AERA's android-16.0.0_r1)
-        mkdir -p .repo/local_manifests
-        cat > .repo/local_manifests/pipa.xml <<'EOF'
-        <?xml version="1.0" encoding="UTF-8"?>
-        <manifest>
-          <remote name="lineage-qcom" fetch="https://github.com/LineageOS" />
-          <project path="hardware/qcom-caf/bootctrl" name="android_hardware_qcom_bootctrl" remote="lineage-qcom" revision="lineage-23.2-caf" />
-          <project path="vendor/qcom/opensource/interfaces" name="android_vendor_qcom_opensource_interfaces" remote="lineage-qcom" revision="lineage-23.2" />
-        </manifest>
-        EOF
-
         repo sync -c --force-sync --no-clone-bundle --no-tags -j$(nproc)
 
     - name: AERA - disable volume keys (no audio on this device)
@@ -157,51 +151,33 @@ jobs:
         PY
         grep -n -B1 -A2 "AERA_NO_VOLUME_KEYS_PATCH" "${{ env.SRC_DIR }}/bootable/recovery/aeraui/core/runner.cpp"
 
-    - name: AERA - apply fast flash ROM scripts patch
+    - name: Patch soong to forward GOMEMLIMIT / GOGC
       run: |
-        # Patch is embedded below, relative to bootable/recovery (-p1).
-        cat > "$RUNNER_TEMP/fastflash-rom-scripts.patch" <<'EOF'
-        --- a/aeraui/platform/aera_backend.cpp
-        +++ b/aeraui/platform/aera_backend.cpp
-        @@ -1547,6 +1547,16 @@
-               } performance;
-               DataManager::SetProgress(0.0f);
-               DataManager::SetValue("tw_size_progress", "");
-        +      // Fast flash bypasses the ZIP installer, so run the same ROM hooks it
-        +      // would have run. Only for a full-payload (ROM) flash, never for manual
-        +      // image selection. The pre script runs before any partition is claimed.
-        +      const bool run_rom_scripts = request.payload_full;
-        +      if (run_rom_scripts && TWFunc::Path_Exists(AERA_PRE_ROM_FLASH_SCRIPT)) {
-        +        DataManager::SetValue("tw_file_progress", "Running pre-flash script");
-        +        TWFunc::Fox_Property_Set("aera.fast_flash", "1");
-        +        TWFunc::Fox_Property_Set("aera.fast_flash.slot", request.payload_slot);
-        +        TWFunc::RunFoxScript(AERA_PRE_ROM_FLASH_SCRIPT, request.path);
-        +      }
-               std::string error;
-               std::atomic<size_t> verified_count{0};
-               bool writer_started = false;
-        @@ -1667,6 +1677,11 @@
-                     " images were flashed and verified. Remaining images were not flashed.";
-                 return fail(detail);
-               }
-        +      // Success only: a failed or partial flash never reaches this point.
-        +      if (run_rom_scripts && TWFunc::Path_Exists(AERA_POST_ROM_FLASH_SCRIPT)) {
-        +        DataManager::SetValue("tw_file_progress", "Running post-flash script");
-        +        TWFunc::RunFoxScript(AERA_POST_ROM_FLASH_SCRIPT, request.path);
-        +      }
-               DataManager::SetValue("tw_file_progress", request.payload_full ?
-                   "Full payload flashed and verified; active slot unchanged" :
-                   "Selected images flashed and verified; active slot unchanged");
-        EOF
-        PATCH="$RUNNER_TEMP/fastflash-rom-scripts.patch"
-        cd "${{ env.SRC_DIR }}/bootable/recovery"
-        if patch -p1 -R --dry-run -s < "$PATCH" >/dev/null 2>&1; then
-          echo "Patch already applied, skipping"
-        else
-          patch -p1 --dry-run < "$PATCH" || { echo "::error::fastflash patch does not apply to this bootable/recovery"; exit 1; }
-          patch -p1 < "$PATCH"
-        fi
-        grep -rn "AERA_PRE_ROM_FLASH_SCRIPT\|AERA_POST_ROM_FLASH_SCRIPT" . | head
+        # soong_ui builds a sanitized environment for the soong invocation, so
+        # GOMEMLIMIT/GOGC exported in the shell never reach the Go processes.
+        # Forward them so the Go GC stays within the memory limit instead of
+        # getting OOM-killed on the runner.
+        python3 - <<'PYEOF'
+        path = "${{ env.SRC_DIR }}/build/soong/ui/build/soong.go"
+        with open(path, "r") as f:
+            src = f.read()
+        target = "\tinvocationEnv := make(map[string]string)\n"
+        inject = (
+            '\tinvocationEnv := make(map[string]string)\n'
+            '\tfor _, k := range []string{"GOMEMLIMIT", "GOGC"} {\n'
+            '\t\tif v := os.Getenv(k); v != "" {\n'
+            '\t\t\tinvocationEnv[k] = v\n'
+            '\t\t}\n'
+            '\t}\n'
+        )
+        if 'invocationEnv[k] = v' in src:
+            print("soong.go already patched")
+        else:
+            assert target in src, "invocationEnv target not found in soong.go"
+            with open(path, "w") as f:
+                f.write(src.replace(target, inject, 1))
+            print("Patched build/soong/ui/build/soong.go to forward GOMEMLIMIT and GOGC")
+        PYEOF
 
     - name: Get bootable/recovery commit
       id: recovery_commit
@@ -225,37 +201,30 @@ jobs:
         echo "commit=$COMMIT" >> $GITHUB_OUTPUT
         echo "device tree: $COMMIT"
 
-    - name: Set swap space
-      timeout-minutes: 15
-      uses: pierotofy/set-swap-space@master
-      with:
-        swap-size-gb: 30
+    - name: Show system resources
+      run: |
+        echo "CPU cores:"; nproc
+        echo; echo "Memory:"; free -h
+        echo; echo "Swap:"; swapon --show
+        echo; echo "Disk:"; df -h
 
     - name: Build recovery
       timeout-minutes: 240
       run: |
         set -o pipefail
-        echo "BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
         mkdir -p "$GITHUB_WORKSPACE/logs"
         cd "${{ env.SRC_DIR }}"
-
-        # Must be exported BEFORE envsetup/lunch: BoardConfig.mk, device.mk,
-        # aera_pipa.mk and vendorsetup.sh all switch on AERA_VENDOR_BOOT_RECOVERY
-        # (header v4, recovery ramdisk in vendor_boot, AERA_VARIANT=vBaR,
-        # vendor_boot fstab, ...). vendorsetup.sh exports AERA_BUILD_DEVICE itself.
-        if [ "${{ inputs.vendor_boot_recovery }}" = "true" ]; then
-          export AERA_VENDOR_BOOT_RECOVERY=1
-          echo "Mode: vendor_boot-as-recovery"
-        else
-          unset AERA_VENDOR_BOOT_RECOVERY
-          echo "Mode: recovery-as-boot"
-        fi
 
         set +e
         source build/envsetup.sh
         set -e
 
         export ALLOW_MISSING_DEPENDENCIES=true
+
+        # Memory limits (GOMEMLIMIT/GOGC are forwarded by the soong.go patch)
+        export _JAVA_OPTIONS="-Xmx4g"
+        export GOMEMLIMIT="12GiB"
+        export GOGC="40"
 
         # Compiler cache (non-fatal: the build continues without it)
         if command -v ccache >/dev/null 2>&1; then
@@ -277,9 +246,29 @@ jobs:
 
         lunch ${{ env.MAKEFILE_NAME }}
 
-        # vendor_boot mode -> vendorbootimage ; normal mode -> recoveryimage
+        # Leave one core free so the runner stays responsive and avoids OOM
+        JOBS=$(( $(nproc --all) > 2 ? $(nproc --all) - 1 : 1 ))
+        echo "Building with -j${JOBS}"
+
         # full console output is also kept as an artifact (recovery-build-logs)
-        mka adbd ${{ env.BUILD_TARGET }}image -j$(nproc --all) 2>&1 | tee "$GITHUB_WORKSPACE/logs/mka.log"
+        set +e
+        mka adbd ${{ env.BUILD_TARGET }}image -j"$JOBS" 2>&1 | tee "$GITHUB_WORKSPACE/logs/mka.log"
+        BUILD_STATUS=${PIPESTATUS[0]}
+        set -e
+
+        if [ "$BUILD_STATUS" -ne 0 ]; then
+          echo "Build exited with code $BUILD_STATUS"
+          echo "Recent OOM/kernel kill messages (if any):"
+          sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 20 || true
+          exit "$BUILD_STATUS"
+        fi
+
+    - name: Show system resources post-build
+      if: always()
+      run: |
+        echo "Memory:"; free -h
+        echo; echo "Swap:"; swapon --show
+        echo; echo "Disk:"; df -h
 
     - name: Show compiler cache statistics
       if: always()
@@ -298,31 +287,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
         fi
 
-    # Save the cache when the build succeeded, or when it ran for 1.5 h or more
-    # (even if it failed or timed out) so a retry does not start from scratch.
-    - name: Decide whether to save the compiler cache
-      id: ccache_decide
-      if: always()
-      run: |
-        save=false
-        if [ -n "$BUILD_START" ]; then
-          elapsed=$(( $(date +%s) - BUILD_START ))
-          echo "Build step ran for ${elapsed}s (job status: ${{ job.status }})"
-          if [ "${{ job.status }}" = "success" ] || [ "$elapsed" -ge 5400 ]; then
-            save=true
-          fi
-        else
-          echo "Build step never started; not saving the cache."
-        fi
-        echo "save=$save" >> "$GITHUB_OUTPUT"
-        echo "Save compiler cache: $save"
-
     - name: Save compiler cache
-      if: always() && steps.ccache_decide.outputs.save == 'true'
+      if: success() && steps.ccache_restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: ${{ env.CCACHE_DIR }}
-        key: ${{ env.MANIFEST_BRANCH }}-pipa-ccache-${{ github.run_id }}
+        key: ${{ env.MANIFEST_BRANCH }}-sky-ccache
       continue-on-error: true
 
     - name: Upload recovery build logs (always)
@@ -338,71 +308,6 @@ jobs:
           ${{ env.SRC_DIR }}/out/build.trace.gz
           ${{ env.SRC_DIR }}/out/.ninja_log
         if-no-files-found: ignore
-
-    # Replace the stock flashable zip with the installer from .github + the
-    # freshly built recovery ramdisk, keeping the original file name.
-    - name: Replace flashable zip with installer + ramdisk.cpio
-      run: |
-        set -euo pipefail
-        shopt -s nullglob
-        D="$GITHUB_WORKSPACE/${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}"
-        I="$GITHUB_WORKSPACE/repo/.github"
-        T="$(mktemp -d)"
-        P="$T/pkg"
-        mkdir -p "$P"
-
-        # 1. installer template (.github/installer.zip, or the unpacked .github/installer/)
-        if [ -f "$I/installer.zip" ]; then
-          unzip -q "$I/installer.zip" -d "$P"
-        elif [ -d "$I/installer" ]; then
-          cp -a "$I/installer/." "$P/"
-        else
-          echo "::error::no installer found: add .github/installer.zip (or .github/installer/) to the repo"
-          exit 1
-        fi
-        U="$P/META-INF/com/google/android/update-binary"
-        [ -f "$U" ] || { echo "::error::installer has no META-INF/com/google/android/update-binary"; exit 1; }
-        chmod 755 "$U"
-        chmod 755 "$P"/tools/* 2>/dev/null || true
-        rm -f "$P/ramdisk.cpio"
-
-        # 2. ramdisk.cpio = the recovery ramdisk of this build
-        #    (update-binary decompresses it itself via magiskboot if needed)
-        R="$P/ramdisk.cpio"
-        SRC=
-        for n in ramdisk-recovery.img ramdisk-recovery.cpio \
-                 vendor_ramdisk-recovery.img vendor_ramdisk-recovery.cpio \
-                 vendor_ramdisk/recovery.cpio; do
-          if [ -f "$D/$n" ]; then SRC="$D/$n"; break; fi
-        done
-        if [ -n "$SRC" ]; then
-          echo "ramdisk source: $SRC"
-          cp "$SRC" "$R"
-        elif [ -d "$D/recovery/root" ]; then
-          echo "ramdisk source: packing $D/recovery/root"
-          ( cd "$D/recovery/root" && find . -mindepth 1 | cpio -o -H newc -R 0:0 > "$R" )
-        else
-          echo "::error::no recovery ramdisk found in $D"
-          ls -la "$D"
-          exit 1
-        fi
-        [ -s "$R" ] || { echo "::error::ramdisk.cpio is empty"; exit 1; }
-        ls -l "$R"
-
-        # 3. nuke the existing zip(s), keep their names
-        names=()
-        for z in "$D"/AERA-R*.zip; do names+=("$(basename "$z")"); done
-        if [ ${#names[@]} -eq 0 ]; then
-          # no zip was produced: derive the name from the image
-          for i in "$D"/AERA-R*.img; do names+=("$(basename "${i%.img}").zip"); done
-        fi
-        [ ${#names[@]} -gt 0 ] || { echo "::error::no AERA-R* zip or img to take the name from"; ls -la "$D"; exit 1; }
-        rm -f "$D"/AERA-R*.zip "$D"/AERA-R*.zip.md5
-
-        for n in "${names[@]}"; do
-          ( cd "$P" && zip -qr9X "$D/$n" . )
-          echo "created $n"
-        done
 
     - name: Verify the flashable zip
       run: |
@@ -426,24 +331,36 @@ jobs:
     - name: Check the output directory
       run: ls -l "${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/"
 
+    - name: Upload recovery images as an artifact (in case the release step fails)
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: recovery-images
+        path: |
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.img
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip.md5
+        if-no-files-found: ignore
+
     - name: Upload to release
       uses: softprops/action-gh-release@v3
       with:
         files: |
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.img
           ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip
+          ${{ env.SRC_DIR }}/out/target/product/${{ env.DEVICE_NAME }}/AERA-R*.zip.md5
         fail_on_unmatched_files: false
-        name: ${{ env.DEVICE_NAME }}-${{ inputs.vendor_boot_recovery && 'vBaR' || 'boot' }}-${{ env.DEVICE_TREE_BRANCH }}-${{ steps.devtree_commit.outputs.commit }}
+        name: ${{ env.DEVICE_NAME }}-${{ env.DEVICE_TREE_BRANCH }}-${{ steps.devtree_commit.outputs.commit }}
         tag_name: ${{ github.run_id }}
         body: |
           Manifest: ${{ env.MANIFEST_BRANCH }}
           Device: ${{ env.DEVICE_NAME }}
-          Target: ${{ env.BUILD_TARGET }}image
-          vendor_boot-as-recovery: ${{ inputs.vendor_boot_recovery }}
+          Target: ${{ env.BUILD_TARGET }}
           Lunch: ${{ env.MAKEFILE_NAME }}
           Device tree branch: ${{ env.DEVICE_TREE_BRANCH }}
-          Device tree commit: ${{ steps.devtree_commit.outputs.commit }}
+          Device tree commit: [${{ steps.devtree_commit.outputs.commit }}](${{ env.DEVICE_TREE_WEB }}/tree/${{ steps.devtree_commit.outputs.commit }})
           bootable/recovery commit: [${{ steps.recovery_commit.outputs.commit }}](https://github.com/AERA-Recovery/android_bootable_recovery/tree/${{ steps.recovery_commit.outputs.commit }})
-          Volume keys disabled: ${{ inputs.nuke_volume_keys }}
+          Credits: heppysingh
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -455,7 +372,7 @@ jobs:
       - name: Job results
         run: |
           {
-            echo "## AERA recovery build (pipa)"
+            echo "## AERA recovery build"
             echo
             echo "| job | result |"
             echo "|---|---|"
