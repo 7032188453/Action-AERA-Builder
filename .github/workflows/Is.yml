@@ -1,4 +1,11 @@
-name: is
+# ============================================================
+# Credits
+#   - heppysingh
+#   - azzyc
+#   - all contributors 
+# ============================================================
+
+name: Build AERA recovery sky
 
 on:
   workflow_dispatch:
@@ -17,12 +24,6 @@ on:
 
       nuke_volume_keys:
         description: "Disable the hardware volume keys (no overlay, no audio volume file updates)"
-        required: false
-        default: true
-        type: boolean
-
-      nvt_blank_fix:
-        description: "Skip the blank/wake cycle at recovery start on NVT panels (m19_36); FTS panels (m19_42) keep it"
         required: false
         default: true
         type: boolean
@@ -93,6 +94,26 @@ jobs:
       with:
         distribution: 'zulu'
         java-version: '17'
+
+    - name: Set swap space
+      timeout-minutes: 15
+      uses: pierotofy/set-swap-space@master
+      with:
+        swap-size-gb: 30
+
+    - name: Enable zram
+      run: |
+        # Extra compressed swap so soong/ninja don't get OOM-killed.
+        # Non-fatal: the build continues on plain swap if zram is unavailable.
+        if sudo modprobe zram; then
+          ZRAM_DEV=$(sudo zramctl --find --size 12G --algorithm zstd) && \
+          sudo mkswap "$ZRAM_DEV" && \
+          sudo swapon -p 100 "$ZRAM_DEV" || \
+          echo "::warning::zram setup failed; continuing without it."
+        else
+          echo "::warning::zram module unavailable; continuing without it."
+        fi
+        swapon --show
 
     - name: Sync AERA sources
       run: |
@@ -1453,80 +1474,33 @@ jobs:
         PY
         grep -n -B1 -A2 "AERA_NO_VOLUME_KEYS_PATCH" "${{ env.SRC_DIR }}/bootable/recovery/aeraui/core/runner.cpp"
 
-    - name: AERA - blank screen on boot only for non-NVT panels
-      if: ${{ inputs.nvt_blank_fix }}
+    - name: Patch soong to forward GOMEMLIMIT / GOGC
       run: |
-        # TW_SCREEN_BLANK_ON_BOOT (aeraui/platform/aera_ui_host.cpp, gui_init)
-        # blanks and wakes the panel at recovery start. FTS panels (m19_42_*)
-        # need that, but on NVT panels (m19_36_*) it collides with the
-        # touch-FW load and breaks the display. Keep the flag true in
-        # BoardConfig; skip the cycle at runtime when an NVT panel is found:
-        #   1) /proc/cmdline msm_drm.dsi_display0=...m19_36 / m19_42...
-        #   2) fallback: /proc/NVTSPI or /proc/nvt_fw_version exists
-        python3 - <<'PY'
-        import re, sys
-        from pathlib import Path
-
-        f = Path("${{ env.SRC_DIR }}/bootable/recovery/aeraui/platform/aera_ui_host.cpp")
-        s = f.read_text()
-        if "AERA_NVT_BLANK_ON_BOOT_PATCH" in s:
-            sys.exit(0)
-
-        def fail(msg):
-            print("lines mentioning blank / the flag in", f)
-            for i, l in enumerate(s.split("\n"), 1):
-                if "BLANK_ON_BOOT" in l or "Blank(" in l or "Wake(" in l:
-                    print(f"  {i}: {l}")
-            sys.exit("::error::" + msg)
-
-        helper = '''/* AERA_NVT_BLANK_ON_BOOT_PATCH */
-        static bool aera_panel_is_nvt() {
-          char b[4096] = {0};
-          std::ifstream f("/proc/cmdline");
-          if (f) {
-            f.read(b, sizeof(b) - 1);
-            b[f.gcount()] = 0;
-            if (std::strstr(b, "m19_36") || std::strstr(b, "n19_36")) return true;
-            if (std::strstr(b, "m19_42") || std::strstr(b, "n19_42")) return false;
-          }
-          return access("/proc/NVTSPI", F_OK) == 0 ||
-                 access("/proc/nvt_fw_version", F_OK) == 0;
-        }
-
-        '''
-
-        # 1) unistd.h for access()
-        inc = "#include <iterator>\n"
-        if s.count(inc) != 1:
-            fail("#include <iterator> anchor not found exactly once")
-        s = s.replace(inc, inc + "#include <unistd.h>\n", 1)
-
-        # 2) helper right before gui_init
-        anchor = 'extern "C" int gui_init() {'
-        if s.count(anchor) != 1:
-            fail("gui_init anchor not found exactly once")
-        s = s.replace(anchor, helper + anchor, 1)
-
-        # 3) wrap the blank/wake cycle
-        pat = re.compile(
-            r'(#ifdef TW_SCREEN_BLANK_ON_BOOT[ \t]*\n)'
-            r'([ \t]*aeraScreenTimer\.Blank\(\);[ \t]*\n)'
-            r'([ \t]*aeraScreenTimer\.Wake\(\);[ \t]*\n)'
-            r'(#endif)')
-        m = pat.search(s)
-        if not m:
-            fail("TW_SCREEN_BLANK_ON_BOOT block in gui_init differs, update the patch")
-        new = (m.group(1) +
-               "  if (aera_panel_is_nvt()) {\n"
-               '    gui_print("I:NVT panel detected, skipping blank-on-boot.\\n");\n'
-               "  } else {\n"
-               "    aeraScreenTimer.Blank();\n"
-               "    aeraScreenTimer.Wake();\n"
-               "  }\n" + m.group(4))
-        s = s[:m.start()] + new + s[m.end():]
-        f.write_text(s)
-        print("patched", f)
-        PY
+        # soong_ui builds a sanitized environment for the soong invocation, so
+        # GOMEMLIMIT/GOGC exported in the shell never reach the Go processes.
+        # Forward them so the Go GC stays within the memory limit instead of
+        # getting OOM-killed on the runner.
+        python3 - <<'PYEOF'
+        path = "${{ env.SRC_DIR }}/build/soong/ui/build/soong.go"
+        with open(path, "r") as f:
+            src = f.read()
+        target = "\tinvocationEnv := make(map[string]string)\n"
+        inject = (
+            '\tinvocationEnv := make(map[string]string)\n'
+            '\tfor _, k := range []string{"GOMEMLIMIT", "GOGC"} {\n'
+            '\t\tif v := os.Getenv(k); v != "" {\n'
+            '\t\t\tinvocationEnv[k] = v\n'
+            '\t\t}\n'
+            '\t}\n'
+        )
+        if 'invocationEnv[k] = v' in src:
+            print("soong.go already patched")
+        else:
+            assert target in src, "invocationEnv target not found in soong.go"
+            with open(path, "w") as f:
+                f.write(src.replace(target, inject, 1))
+            print("Patched build/soong/ui/build/soong.go to forward GOMEMLIMIT and GOGC")
+        PYEOF
 
     - name: Get bootable/recovery commit
       id: recovery_commit
@@ -1550,11 +1524,12 @@ jobs:
         echo "commit=$COMMIT" >> $GITHUB_OUTPUT
         echo "device tree: $COMMIT"
 
-    - name: Set swap space
-      timeout-minutes: 15
-      uses: pierotofy/set-swap-space@master
-      with:
-        swap-size-gb: 30
+    - name: Show system resources
+      run: |
+        echo "CPU cores:"; nproc
+        echo; echo "Memory:"; free -h
+        echo; echo "Swap:"; swapon --show
+        echo; echo "Disk:"; df -h
 
     - name: Build recovery
       timeout-minutes: 240
@@ -1568,6 +1543,11 @@ jobs:
         set -e
 
         export ALLOW_MISSING_DEPENDENCIES=true
+
+        # Memory limits (GOMEMLIMIT/GOGC are forwarded by the soong.go patch)
+        export _JAVA_OPTIONS="-Xmx4g"
+        export GOMEMLIMIT="12GiB"
+        export GOGC="40"
 
         # Compiler cache (non-fatal: the build continues without it)
         if command -v ccache >/dev/null 2>&1; then
@@ -1589,8 +1569,29 @@ jobs:
 
         lunch ${{ env.MAKEFILE_NAME }}
 
+        # Leave one core free so the runner stays responsive and avoids OOM
+        JOBS=$(( $(nproc --all) > 2 ? $(nproc --all) - 1 : 1 ))
+        echo "Building with -j${JOBS}"
+
         # full console output is also kept as an artifact (recovery-build-logs)
-        mka adbd ${{ env.BUILD_TARGET }}image -j$(nproc --all) 2>&1 | tee "$GITHUB_WORKSPACE/logs/mka.log"
+        set +e
+        mka adbd ${{ env.BUILD_TARGET }}image -j"$JOBS" 2>&1 | tee "$GITHUB_WORKSPACE/logs/mka.log"
+        BUILD_STATUS=${PIPESTATUS[0]}
+        set -e
+
+        if [ "$BUILD_STATUS" -ne 0 ]; then
+          echo "Build exited with code $BUILD_STATUS"
+          echo "Recent OOM/kernel kill messages (if any):"
+          sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 20 || true
+          exit "$BUILD_STATUS"
+        fi
+
+    - name: Show system resources post-build
+      if: always()
+      run: |
+        echo "Memory:"; free -h
+        echo; echo "Swap:"; swapon --show
+        echo; echo "Disk:"; df -h
 
     - name: Show compiler cache statistics
       if: always()
@@ -1631,9 +1632,6 @@ jobs:
           ${{ env.SRC_DIR }}/out/.ninja_log
         if-no-files-found: ignore
 
-    # Non-fatal: confirms the debug strings actually made it into the built
-    # recovery (the jail launcher is compiled into it). A warning here means
-    # the patched file is not part of this product's build.
     - name: Verify the flashable zip
       run: |
         set +e
@@ -1685,7 +1683,6 @@ jobs:
           Device tree branch: ${{ env.DEVICE_TREE_BRANCH }}
           Device tree commit: [${{ steps.devtree_commit.outputs.commit }}](${{ env.DEVICE_TREE_WEB }}/tree/${{ steps.devtree_commit.outputs.commit }})
           bootable/recovery commit: [${{ steps.recovery_commit.outputs.commit }}](https://github.com/AERA-Recovery/android_bootable_recovery/tree/${{ steps.recovery_commit.outputs.commit }})
-          NVT blank-on-boot fix: ${{ inputs.nvt_blank_fix }}
           Lite UI patch: ${{ inputs.aera_lite_patch }}
           Pipelined present patch: ${{ inputs.aera_pipeline_patch }}
       env:
