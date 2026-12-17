@@ -5,7 +5,7 @@
 #   - all contributors 
 # ============================================================
 
-name: Build AERA recovery sky
+name: Build AERA recovery sky eees
 
 on:
   workflow_dispatch:
